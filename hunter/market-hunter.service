@@ -1,0 +1,22 @@
+[Unit]
+Description=TideQuant Market Hunter paper scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=market-hunter
+WorkingDirectory=/opt/MarketHunter
+EnvironmentFile=/etc/market-hunter.conf
+Environment=HUNTER_DB=/var/lib/market-hunter/hunter.sqlite3
+ExecStart=/usr/bin/python3 -Bu /opt/MarketHunter/hunter.py run
+Restart=on-failure
+RestartSec=15
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+
