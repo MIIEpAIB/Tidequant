@@ -1,0 +1,10 @@
+MODE=demo
+LIVE_CONFIRM=
+OKX_BASE=https://www.okx.com
+OKX_KEY=''
+OKX_SECRET=''
+OKX_PASSPHRASE=''
+TG_TOKEN=''
+TG_CHAT_ID=''
+COST_RATE=0.002
+STATE_DIR=/var/lib/tidequant

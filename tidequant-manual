@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+app_dir=/opt/Tidequant
+case "${1:-}" in
+    check) set -- --check ;;
+    open|close|roundtrip|status|resume)
+        systemctl is-active --quiet tidequant.service || { echo "TideQuant service inactive" >&2; exit 1; }
+        set -- --manual "$@" ;;
+    *) echo "Usage: tidequant-manual check|status|resume|open|close|roundtrip [--symbol BTC] [--side long|short] [--size minimum|strategy] [--confirm demo|live]" >&2
+       exit 2 ;;
+esac
+exec systemd-run --wait --pipe --collect -p EnvironmentFile=/etc/tidequant.conf \
+    -p WorkingDirectory="$app_dir" /usr/bin/python3 -B "$app_dir/bot.py" "$@"
