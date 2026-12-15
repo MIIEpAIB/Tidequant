@@ -45,7 +45,11 @@ class Broker:
             require(os.getenv(key),"缺少 "+key)
         if mode=="live" and not check:
             require(os.getenv("LIVE_CONFIRM")=="ENABLE_REAL_ORDERS","实盘未解锁")
-        self.codes = {s.strip().upper()+"-USDT-SWAP" for s in os.environ["HUNTER_SYMBOLS"].split(",")}
+        tokens = [s.strip().upper() for s in os.environ["HUNTER_SYMBOLS"].split(",")]
+        self.all_swaps = tokens == ["ALL"]
+        require(all(tokens) and ("ALL" not in tokens or self.all_swaps),
+                "HUNTER_SYMBOLS 请单独填写 ALL 或币种列表，如 ETH,SOL")
+        self.codes = set() if self.all_swaps else {s+"-USDT-SWAP" for s in tokens}
         self.cap = D(os.environ["HUNTER_MAX_USDT"])
         require(0<self.cap<=1000000,"名义上限无效")
         cfg = okx.account("config")[0]
@@ -82,11 +86,16 @@ class Broker:
         spec = okx.instrument(code)
         require(spec["instCategory"]=="1" and spec["ruleType"]=="normal",code+" 非普通加密合约")
         lev = okx.account("leverage-info",instId=code,mgnMode="isolated")[0]
-        require(D(lev["lever"])==2,code+" 逐仓杠杆需为 2x")
+        if D(lev["lever"])!=2:
+            if self.all_swaps:
+                logging.warning("跳过 %s 逐仓杠杆 %sx，要求 2x",code,lev["lever"])
+                return None
+            raise RuntimeError(code+" 逐仓杠杆需为 2x")
         return spec
 
     def check(self):
-        print(self.account_type,"尾号",self.s["uid"][-4:],"程序白名单",",".join(sorted(self.codes)))
+        print(self.account_type,"尾号",self.s["uid"][-4:],"程序白名单",
+              "ALL 动态扫描池，合约规格和逐仓 2x 在入场前逐个检查" if self.all_swaps else ",".join(sorted(self.codes)))
         eq,avail = self.balance()
         positions,orders,stops = self.snapshot()
         print(okx.MODE,"USDT权益",eq,"可用",avail,"持仓",len(positions),"挂单",len(orders),"条件单",len(stops))
@@ -216,19 +225,36 @@ class Broker:
             return
         for item in ranking:
             code=item["code"]
-            if (code not in self.codes or item["venue"]!="swap" or not item["entry_signal"]
+            if (item["venue"]!="swap" or not code.endswith("-USDT-SWAP") or not item["entry_signal"]
                     or item["minute"]!=end-1 or self.s["cool"].get(code,0)>time.time()):
                 continue
-            spec=self.spec(code)
+            if not self.all_swaps and code not in self.codes:
+                logging.info("跳过 %s 不在白名单",code)
+                continue
+            if int(time.time()//60)!=end:
+                return
+            try:
+                spec=self.spec(code)
+            except ValueError as exc:
+                if not self.all_swaps or not str(exc).startswith("Unsupported contract "):
+                    raise
+                logging.warning("跳过 %s 不支持的合约规格",code)
+                continue
+            if not spec:
+                continue
             equity,avail=self.balance()
             require(equity>self.s["peak"]*.92 and not any(self.snapshot()),"入场前资金或持仓异常")
             price=quote(item)
             if not price>0 or abs(price/item["price"]-1)>.01:
+                logging.info("跳过 %s 报价无效或偏离超过 1%%",code)
                 continue
             side=item["side"]
             params=plan(spec,price,side,item["atr"],equity,avail,self.cap)
-            if not params or int(time.time()//60)!=end:
+            if not params:
+                logging.info("跳过 %s 止损距离或可下单张数不符合限制",code)
                 continue
+            if int(time.time()//60)!=end:
+                return
             size,stop=params
             self.s["last"]=end
             self.send(dict(code=code,side=side,size=size,stop=stop,opened=end,checked=end-1,

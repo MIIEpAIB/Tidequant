@@ -5,6 +5,7 @@ OKX_KEY=
 OKX_SECRET=
 OKX_PASSPHRASE=
 # 独立于 OKX API 权限，仅允许这些币种开仓
+# 单独填写 ALL 可授权当前动态扫描池，实盘生效后会扩大交易范围
 HUNTER_SYMBOLS=ETH,SOL
 HUNTER_MAX_USDT=20
 TG_TOKEN=

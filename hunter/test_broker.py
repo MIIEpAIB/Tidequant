@@ -80,6 +80,31 @@ class Exchange(unittest.TestCase):
             self.b.manage()
         self.trade.assert_not_called()
 
+    def test_all(self):
+        with patch.dict(os.environ,HUNTER_SYMBOLS=" all "):
+            b=broker.Broker(self.db,"demo")
+        b.snapshot=lambda: ([],[],[])
+        b.balance=lambda:(680,680)
+        spec=dict(instCategory="1",ruleType="normal",tickSz=".1",lotSz=".1",ctVal=".1",minSz=".1",maxMktSz="100")
+        self.trade.return_value=[dict(sCode="0",ordId="123")]
+        broker.okx.account.side_effect=[[dict(lever="5")],[dict(lever="2")]]
+        items=[dict(code=c,venue=v,entry_signal=True,minute=99,side=1,price=100,atr=1)
+               for c,v in [("A-USDT-SWAP","alpha"),("B-USD-SWAP","swap"),
+                           ("ETH-USDT-SWAP","swap"),("WET-USDT-SWAP","swap")]]
+        with patch("time.time",return_value=6001), patch.object(broker.okx,"instrument",return_value=spec) as api:
+            with patch("builtins.print"):
+                b.check()
+            api.assert_not_called()
+            with self.assertLogs(level="WARNING"):
+                b.enter(items,100,lambda _:100)
+            self.assertEqual(api.call_count,2)
+        self.trade.assert_called_once()
+        self.assertEqual(self.trade.call_args.kwargs["instId"],"WET-USDT-SWAP")
+
+    def test_mixed_all(self):
+        with patch.dict(os.environ,HUNTER_SYMBOLS="ALL,ETH"), self.assertRaisesRegex(RuntimeError,"HUNTER_SYMBOLS"):
+            broker.Broker(self.db,"demo")
+
     def test_signal(self):
         self.b.spec=lambda code:dict(tickSz=".1",lotSz=".1",ctVal=".1",minSz=".1",maxMktSz="100")
         self.b.snapshot=lambda: ([],[],[])
