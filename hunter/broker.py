@@ -1,4 +1,4 @@
-"""Dedicated OKX subaccount. Persist intent before sending any order."""
+"""UID-bound OKX account. Persist intent before sending any order."""
 from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR
 import json
 import logging
@@ -49,7 +49,8 @@ class Broker:
         self.cap = D(os.environ["HUNTER_MAX_USDT"])
         require(0<self.cap<=1000000,"名义上限无效")
         cfg = okx.account("config")[0]
-        require(cfg["uid"]==os.environ["HUNTER_UID"] and cfg["uid"]!=cfg["mainUid"],"需匹配专用子账户 UID")
+        require(cfg["uid"]==os.environ["HUNTER_UID"],"HUNTER_UID 与 API Key 所属账户 UID 不一致")
+        self.account_type = "主账户" if cfg["uid"]==cfg["mainUid"] else "子账户"
         require(cfg["acctLv"]=="2" and cfg["posMode"]=="net_mode" and "trade" in cfg["perm"].split(","),
                 "需要合约模式、单向持仓和交易权限")
         db.execute("CREATE TABLE IF NOT EXISTS broker(id INTEGER PRIMARY KEY, data TEXT)")
@@ -83,6 +84,7 @@ class Broker:
         return spec
 
     def check(self):
+        print(self.account_type,"UID 匹配，程序白名单",",".join(sorted(self.codes)))
         eq,avail = self.balance()
         positions,orders,stops = self.snapshot()
         print(okx.MODE,"USDT权益",eq,"可用",avail,"持仓",len(positions),"挂单",len(orders),"条件单",len(stops))

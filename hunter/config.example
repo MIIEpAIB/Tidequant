@@ -4,7 +4,9 @@ OKX_BASE=https://www.okx.com
 OKX_KEY=
 OKX_SECRET=
 OKX_PASSPHRASE=
+# API Key 所属主账户或子账户的完整 UID
 HUNTER_UID=
+# 独立于 OKX API 权限，仅允许这些币种开仓
 HUNTER_SYMBOLS=ETH,SOL
 HUNTER_MAX_USDT=20
 TG_TOKEN=

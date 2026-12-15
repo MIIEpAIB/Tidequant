@@ -21,6 +21,21 @@ class Exchange(unittest.TestCase):
         self.b=broker.Broker(self.db,"demo")
         self.pos=dict(code="SOL-USDT-SWAP",side=1,size="1",stop="98",opened=1,checked=1,trail=98,distance=2)
 
+    def test_main_account_uid(self):
+        broker.okx.account.return_value[0]["mainUid"]="2"
+        self.assertEqual(broker.Broker(self.db,"demo").account_type,"主账户")
+        with patch.dict(os.environ,HUNTER_UID="9"):
+            with self.assertRaisesRegex(RuntimeError,"HUNTER_UID"):
+                broker.Broker(self.db,"demo")
+        self.trade.assert_not_called()
+
+    def test_account_change_blocked(self):
+        self.b.save()
+        broker.okx.account.return_value[0]["uid"]="1"
+        with patch.dict(os.environ,HUNTER_UID="1"):
+            with self.assertRaisesRegex(RuntimeError,"账本"):
+                broker.Broker(self.db,"demo")
+
     def test_live_lock(self):
         with patch.object(broker.okx,"MODE","live"):
             with self.assertRaisesRegex(RuntimeError,"未解锁"):

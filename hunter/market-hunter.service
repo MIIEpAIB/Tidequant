@@ -1,5 +1,5 @@
 [Unit]
-Description=TideQuant Market Hunter paper scanner
+Description=TideQuant Market Hunter
 After=network-online.target
 Wants=network-online.target
 

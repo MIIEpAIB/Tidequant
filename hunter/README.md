@@ -1,6 +1,6 @@
 # TideQuant Market Hunter · OKX 执行版
 
-默认 paper。demo 和 live 使用 OKX 交易 API，live 会动用真实资金。原版 TideQuant 与 Hunter 必须使用不同的专用子账户，禁止其他机器人或人工在 Hunter 账户同时交易。首次升级先检查旧配置，安装保留非空配置，不自动追加新字段。
+默认 paper。demo 和 live 使用 OKX 交易 API，live 会动用真实资金。支持主账户和子账户。请让 Hunter 独占交易账户，其他程序或人工持仓、挂单会干扰核对。HUNTER_SYMBOLS 是本地白名单，OKX 开通全部币种不会自动扩大交易范围。首次升级先检查旧配置，安装保留非空配置，不自动追加新字段。
 
 ## 升级与配置
 
@@ -17,10 +17,10 @@
     HUNTER_MODE=live
     LIVE_CONFIRM=
     OKX_BASE=https://www.okx.com
-    OKX_KEY=子账户APIKey
-    OKX_SECRET=子账户SecretKey
+    OKX_KEY=账户APIKey
+    OKX_SECRET=账户SecretKey
     OKX_PASSPHRASE=创建密钥时的口令
-    HUNTER_UID=专用子账户完整数字UID
+    HUNTER_UID=API密钥所属账户完整数字UID
     HUNTER_SYMBOLS=ETH,SOL
     HUNTER_MAX_USDT=20
     HUNTER_LIMIT=132
@@ -52,7 +52,7 @@ check 仅读取 OKX，要求空仓且无普通挂单和 conditional 条件单。
 ## 交易所模式的差异
 
 - 仅 OKX 普通 USDT 永续。白名单限制可交易标的，不保证入池。BTC 是基准，自身相对强度恒为零。交易所模式只在空仓且未暂停时扫描。持仓期间优先管理仓位，信号统计会有缺口。
-- 以专用子账户实际 USDT 权益估算单笔 0.5% 风险，名义上限取 HUNTER_MAX_USDT 和权益的较小值。按合约面值及步长向下取整，不够最小张数跳过。市价成交可能滑点超限。HUNTER_CAPITAL、HUNTER_FIXED 只用于本地模拟，请保持默认。
+- 以绑定账户实际 USDT 权益估算单笔 0.5% 风险，名义上限取 HUNTER_MAX_USDT 和权益的较小值。按合约面值及步长向下取整，不够最小张数跳过。市价成交可能滑点超限。HUNTER_CAPITAL、HUNTER_FIXED 只用于本地模拟，请保持默认。
 - 一次一个仓位。下单附交易所止损，核对失败尝试 reduceOnly 退出。移动保护由进程按分钟收盘计算，不会更新交易所初始止损。持有 360 分钟、行情恢复后发现超过缓存、或权益较峰值回撤 8% 时尝试只减仓退出。断线或交易所拒单时退出不保证成功。暂停只阻止新开仓，需人工关注残仓和未确认订单。
 - 独立数据库后缀 .live 和 .demo。程序会在请求前持久化订单意图，重启按 clOrdId 查询。实际收益、手续费和资金费用以 OKX 成交与账单为准。Telegram 可选。
 
