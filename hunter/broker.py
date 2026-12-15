@@ -142,6 +142,7 @@ class Broker:
         print("只读检查完成，未验证实际下单权限范围")
 
     def send(self,pos,opening):
+        require(not self.read_only,"只读检查禁止下单")
         require(not self.s["pending"],"订单待核对")
         cid = "mh"+uuid.uuid4().hex[:26]
         side = pos["side"] if opening else -pos["side"]
@@ -154,7 +155,8 @@ class Broker:
         else:
             args["reduceOnly"]=True
         self.s["pending"]=dict(cid=cid,opening=opening,pos=pos,sent=time.time())
-        self.save(f"准备{'开' if opening else '平'}仓 {pos['code']} {args['side']} {pos['size']}张 止损 {pos['stop']} {cid}")
+        model=pos.get("signal",{}).get("model","")
+        self.save(f"{model} 准备{'开' if opening else '平'}仓 {pos['code']} {args['side']} {pos['size']}张 止损 {pos['stop']} {cid}")
         try:
             result = okx.trade("order",post=True,**args)[0]
         except okx.CryptoPermissionDenied:
@@ -164,6 +166,8 @@ class Broker:
             self.save("50123 币种权限拒绝，暂停开仓，立即核对仓位 "+pos["code"])
             raise
         require(result["sCode"]=="0" and result["ordId"],"下单未确认，请核对 "+cid)
+        self.s["pending"]["ordId"]=result["ordId"]
+        self.save(f"OKX 已受理 {pos['code']} {result['ordId']}，等待成交核对")
 
     def record_fill(self,p,order,kind,ref):
         detail={key:order.get(key) for key in ("ordId","avgPx","accFillSz","fee","feeCcy",
@@ -221,7 +225,8 @@ class Broker:
             self.s["pos"]=None
             if not confirmed:
                 self.s["paused"]=True
-            self.save(("交易所止损已成交 " if confirmed else "持仓已消失，暂停并核对成交 ")+p["code"])
+            self.save((f"交易所止损已成交 {p['code']} 均价 {fill.get('avgPx')} 订单损益 {fill.get('pnl')} 手续费 {fill.get('fee')}"
+                       if confirmed else "持仓已消失，暂停并核对成交 "+p["code"]))
             return False
         if p:
             require(len(positions)==1 and positions[0]["instId"]==p["code"] and

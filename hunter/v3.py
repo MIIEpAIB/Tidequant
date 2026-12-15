@@ -1,4 +1,4 @@
-"""Research-only service. Never imports the exchange execution module."""
+"""Explicit live execution or isolated offline research."""
 import argparse
 from collections import defaultdict
 import json
@@ -80,8 +80,11 @@ def rolling(db,first,last,span):
                    unseen=next((s for s in test if s["model"]==selected),None))
 
 
-def summary(db):
+def summary(db,live=False):
     last=db.execute("SELECT * FROM health ORDER BY t DESC LIMIT 1").fetchone()
+    if not last and live:
+        from live_v3 import snapshot
+        return dict(live=snapshot(db),board=[],events=[],forward=[])
     if not last:
         return {"status":"正在预热"}
     t=last["t"]
@@ -95,14 +98,28 @@ def summary(db):
     for e in events:
         details=json.loads(e["details"])
         e["details"]=details["stage"] if isinstance(details,dict) else details
+    if live:
+        from live_v3 import snapshot
+        return dict(last=dict(last),live=snapshot(db),board=board,events=events,forward=[])
     return dict(last=dict(last),models=stats(db),board=board,events=events,positions=state["positions"],
                 paused=state["paused"],forward=[dict(r) for r in db.execute(
                     "SELECT horizon,count(*) n,avg(ret) ret,avg(mfe) mfe,avg(mae) mae FROM forward GROUP BY horizon ORDER BY horizon")])
 
 
-def dashboard(path,port):
+def dashboard_page(live):
+    html=Path(__file__).with_name("dashboard.html").read_text(encoding="utf8")
+    if live:
+        before,after=html.split("</footer>",1)
+        html=before.split("<footer>",1)[0].replace("研究模拟　·　无真实下单","OKX 实盘　·　真实资金").replace(
+            "六组实验 · 已平仓净值","OKX 委托与成交 · 最近 40 条").replace(
+            "首次点火后 · 顺信号方向毛收益","实盘执行日志")
+        html+="<footer>实盘账本 · 以 OKX 成交和账单为准</footer>"+after
+    return html.encode()
+
+
+def dashboard(path,port,live=False):
     from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
-    html=Path(__file__).with_name("dashboard.html").read_bytes()
+    html=dashboard_page(live)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path=="/":
@@ -112,7 +129,7 @@ def dashboard(path,port):
                 db.row_factory=sqlite3.Row
                 try:
                     db.execute("BEGIN")
-                    body=json.dumps(summary(db),allow_nan=False).encode()
+                    body=json.dumps(summary(db,live),allow_nan=False).encode()
                     mime="application/json"
                 finally:
                     db.close()
@@ -169,15 +186,25 @@ def announce(db,t):
         threading.Thread(target=notify,args=("\n".join(lines),),daemon=True).start()
 
 
-def run(db,args):
-    lab=Lab(db)
+def run(db,args,execution=None):
+    lab=Lab(db,execution.models if execution else ())
     db.execute("CREATE TABLE IF NOT EXISTS seconds(code TEXT,t INTEGER,data TEXT,PRIMARY KEY(t,code))")
     if args.port:
-        threading.Thread(target=dashboard,args=(args.db,args.port),daemon=True).start()
+        threading.Thread(target=dashboard,args=(args.db,args.port,bool(execution)),daemon=True).start()
+    try:
+        collect(db,args,execution,lab)
+    finally:
+        if getattr(args,"stream",None):
+            args.stream.stop.set()
+
+
+def collect(db,args,execution,lab):
     stream=None
     refresh=0
     members=set()
     while True:
+        if execution and not execution.worker.is_alive():
+            raise SystemExit("交易线程已退出")
         now=int(time.time()//60)
         watch={w["code"] for w in lab.s["watch"]}
         watch.update(p["code"] for key in ("pending","positions") for p in lab.s[key].values())
@@ -197,6 +224,7 @@ def run(db,args):
             if stream:
                 stream.stop.set()
             stream=new
+            args.stream=stream
             subscribed=codes
             cold=[c for c in codes if len(lab.bars[c])<119]
             if cold:
@@ -250,7 +278,20 @@ def run(db,args):
             lab.checkpoint()
             if end%60==0:
                 db.execute("DELETE FROM seconds WHERE t<?",(end-2880,))
-        announce(db,end-1)
+        if execution:
+            execution.offer(end-1,lab.candidates)
+            import engine
+            with db:
+                for event in db.execute("SELECT * FROM events WHERE t=? AND kind='signal'",(end-1,)):
+                    signal=json.loads(event["details"])
+                    engine.note(db,f"观察 {event['code']} 方向 {event['side']:+} 评分 {signal['score']}，非成交")
+                if end%60==0:
+                    state=json.loads(db.execute("SELECT data FROM broker WHERE id=1").fetchone()[0])
+                    engine.note(db,f"整点 行情 {len(frame)}/{len(codes)} 延迟 {lag:.2f}s "
+                                f"最近权益 {state.get('equity')} U 暂停 {state['paused']} "
+                                f"持仓 {(state['pos'] or {}).get('code','无')} 待核对 {bool(state['pending'])}")
+        else:
+            announce(db,end-1)
         for code in set(lab.bars)-codes:
             lab.bars.pop(code,None)
             lab.oi.pop(code,None)
@@ -259,7 +300,7 @@ def run(db,args):
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("action",choices=["run","report","web","download","replay","export"])
+    p.add_argument("action",choices=["run","report","web","download","replay","export","live","check","resume","status"])
     p.add_argument("--db",default=os.getenv("V3_DB","research.sqlite3"))
     p.add_argument("--limit",type=int,default=132)
     p.add_argument("--port",type=int,default=8787)
@@ -273,12 +314,51 @@ def main():
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(message)s")
     if a.action in ("replay","report","web","export") and not Path(a.db).is_file():
         p.error("找不到研究数据库")
-    if a.action in ("run","download") and os.name=="posix":
+    if a.action in ("live","check","resume","status"):
+        a.db+=".live"
+        if a.action=="status":
+            from live_v3 import snapshot
+            db=sqlite3.connect(Path(a.db).resolve().as_uri()+"?mode=ro",uri=True)
+            print(json.dumps(snapshot(db),ensure_ascii=False,indent=2))
+            return
+        import live_v3
+        models=live_v3.settings()
+        if a.action=="check":
+            import engine
+            from broker import Broker
+            Broker(engine.connect(":memory:",680),"live",True).check()
+            print("V3 实盘策略",",".join(models),"仅检查，未下单")
+            return
+    elif a.action=="run" and os.getenv("HUNTER_MODE")=="live":
+        p.error("实盘请使用 live 命令")
+    if a.db.endswith(".live") and a.action not in ("live","resume"):
+        p.error("实盘库请使用 status")
+    if a.action in ("run","download","live","resume") and os.name=="posix":
         import fcntl
         lock=open(a.db+".lock","a")
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     db=connect(a.db)
-    if a.action=="run":
+    if a.action=="live":
+        execution=live_v3.Executor(a.db,models)
+        while execution.worker.is_alive():
+            try:
+                run(db,a,execution)
+            except Exception:
+                db.rollback()
+                logging.exception("行情采集异常，保持账户核对并重新连接")
+                a.port=0
+                time.sleep(10)
+        raise SystemExit("交易线程停止")
+    elif a.action=="resume":
+        from broker import Broker
+        import engine
+        b=Broker(engine.connect(a.db,680),"live")
+        b.check()
+        if b.s["pending"] or b.s["pos"] or b.balance()[0]<=b.s["peak"]*.92:
+            p.error("存在待确认订单、持仓或回撤超限")
+        b.s["paused"]=False
+        b.save("人工恢复实盘")
+    elif a.action=="run":
         run(db,a)
     elif a.action=="export":
         if not a.out:

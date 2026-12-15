@@ -1,0 +1,24 @@
+[Unit]
+Description=TideQuant Hunter V3 OKX LIVE
+Wants=network-online.target
+After=network-online.target market-hunter.service hunter-v3.service
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/HunterV3Live
+StateDirectory=hunter-v3-live
+EnvironmentFile=/etc/hunter-v3-live.conf
+Environment=V3_DB=/var/lib/hunter-v3-live/account.sqlite3
+ExecStartPre=/bin/sh -c 'if systemctl is-active --quiet market-hunter.service hunter-v3.service; then echo "Stop market-hunter and hunter-v3 first"; exit 1; fi'
+ExecStart=/opt/HunterV3Live/venv/bin/python -Bu /opt/HunterV3Live/v3.py live --db /var/lib/hunter-v3-live/account.sqlite3
+Restart=on-failure
+RestartSec=15
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+

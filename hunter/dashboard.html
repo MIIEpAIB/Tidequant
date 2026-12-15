@@ -39,18 +39,35 @@ function draw(){
 async function update(){
  try{
  const d=await (await fetch('/api')).json();data=d
+ if(d.live){
+ const a=d.live,p=a.position,h=d.last
+ if(a.status){$('health').textContent=a.status;return}
+ const stale=Date.now()/1000-a.updated>45
+ $('health').className=stale||a.problem||a.paused?'bad':''
+ $('health').textContent=[
+ h?(Date.now()/1000-(h.t+1)*60>100?'行情滞后 ':'行情 ')+clock(h.t+1)+' '+h.coverage+'/'+h.total+' 延迟 '+h.lag.toFixed(2)+' 秒':'等待行情',
+ '策略 '+a.models.join(', '),stale?'账户快照过期':'账户已核对',
+ '权益 '+(a.equity==null?'—':a.equity.toFixed(3))+' U',
+ a.paused?'暂停新开仓':'',a.problem||'',
+ p?'持仓 '+p.code+(p.side>0?' 多 ':' 空 ')+p.size+' 张 均价 '+p.entry+' 初始止损 '+p.stop:'本地无持仓',
+ a.pending?'待核对 '+a.pending.cid:'无待确认订单'].filter(Boolean).join('　')
+ $('models').innerHTML=table(['核对时间','策略','合约','类型','方向','状态','成交张数','均价','手续费','订单损益','OKX 订单号'],
+ a.fills.map(r=>[clock(r.ts/60),r.model,r.code,({entry:'开仓',exit:'平仓',stop:'止损'})[r.kind],r.side,r.state,r.accFillSz,r.avgPx,(r.fee||'—')+' '+(r.feeCcy||''),r.pnl,r.ordId]))
+ $('forward').innerHTML=table(['最近记录'],a.messages.map(m=>[m]))
+ }else{
  if(!d.last){$('health').textContent=d.status;return}
  const h=d.last,stale=Date.now()/1000-(h.t+1)*60>100
  $('health').className=stale?'bad':''
  $('health').textContent=(stale?'数据滞后　':'最近收盘　')+clock(h.t+1)+'　覆盖 '+h.coverage+'/'+h.total+'　发现延迟 '+h.lag.toFixed(2)+' 秒　模拟持仓 '+(Object.entries(d.positions).map(([k,p])=>k+' '+p.code).join(' / ')||'无')+'　冻结 '+(d.paused.join(', ')||'无')
  $('models').innerHTML=table(['策略','成交笔数','净损益 U','胜率 %','PF','压力 PF','结算回撤 %'],d.models.map(r=>[r.model+' · '+r.label,r.n,r.net,r.win,r.pf,r.stress,r.dd]))
+ }
  const choice=$('filter').value
  $('filter').replaceChildren(...['全部阶段',...new Set(d.board.map(s=>s.stage))].map(v=>new Option(v,v)))
  $('filter').value=choice;if($('filter').selectedIndex<0)$('filter').selectedIndex=0
  $('events').innerHTML=table(['K线开始','合约','方向','组别','记录'],d.events.map(e=>[clock(e.t),e.code,e.side>0?'多':'空',e.kind,e.details]))
- $('forward').innerHTML=table(['分钟','样本','均值','平均 MFE','平均 MAE'],d.forward.map(r=>[r.horizon,r.n,pct(r.ret),pct(r.mfe),pct(r.mae)]))
+ if(!d.live)$('forward').innerHTML=table(['分钟','样本','均值','平均 MFE','平均 MAE'],d.forward.map(r=>[r.horizon,r.n,pct(r.ret),pct(r.mfe),pct(r.mae)]))
  draw()
- }catch(e){$('health').textContent='读取失败，请检查本地研究服务'}
+ }catch(e){$('health').textContent='读取失败，请检查 Hunter 服务'}
 }
 $('query').oninput=draw;$('filter').onchange=draw;update();setInterval(update,10000)
 </script></html>

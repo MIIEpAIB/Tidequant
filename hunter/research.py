@@ -134,8 +134,10 @@ def transition(state,t,b,signal):
 
 
 class Lab:
-    def __init__(self,db):
+    def __init__(self,db,live_models=()):
         self.db=db
+        self.live_models=live_models
+        self.candidates=[]
         self.bars=defaultdict(lambda:deque(maxlen=4320))
         self.oi=defaultdict(dict)
         row=db.execute("SELECT t,data FROM checkpoint").fetchone()
@@ -216,12 +218,14 @@ class Lab:
                 p["stop"]=d*max(d*p["stop"],d*b.close-2*p["dist"])
 
     def step(self,t,frame,total,lag=0):
+        self.candidates=[]
         if t<=self.t:
             return
         if self.t!=-1 and t!=self.t+1:
             self.s["states"].clear()
             self.s["watch"].clear()
-            self.mark(t,{})
+            if not self.live_models:
+                self.mark(t,{})
         for k,p in list(self.s["pending"].items()):
             if t<p["due"] and (p["code"] not in frame or lag>=60):
                 self.event(t,p["code"],p["side"],k,"等待期间缺数据或迟到")
@@ -229,7 +233,8 @@ class Lab:
         self.t=t
         for code,(b,m) in frame.items():
             self.append(code,b,m)
-        self.mark(t,frame)
+        if not self.live_models:
+            self.mark(t,frame)
         active={c for c in frame if len(self.bars[c])>=120 and frame[c][1].get("member",True)}
         for c in set(self.s["states"])-active:
             self.s["states"].pop(c,None)
@@ -261,6 +266,21 @@ class Lab:
                 choices.append((-seed["score"],code,k,seed,s,b,m))
         for _,code,k,seed,s,b,m in sorted(choices):
             d=seed["side"]*(-1 if k=="D" else 1)
+            width=seed["atr"] if k!="F" else max(seed["atr"],seed["fast"],seed["slow"])
+            if self.live_models:
+                if k not in self.live_models:
+                    continue
+                reason="实盘候选，等待核验"
+                if not ready or lag>=60 or m.get("repair") or frame[BTC][1].get("repair"):
+                    reason="跳过，行情补录、迟到或覆盖不足"
+                elif m.get("spread",1)>.003 or m.get("depth",0)<LIMIT:
+                    reason="跳过，盘口缺失或流动性不足"
+                else:
+                    self.candidates.append(dict(code=code,venue="swap",entry_signal=True,
+                        minute=t,side=d,price=b.close,atr=width,model=k,score=seed["score"],
+                        ignition=seed["minute"],depth=m["depth"]))
+                self.event(t,code,d,k,reason)
+                continue
             why=None
             if not ready or lag>=60:
                 why="迟到或覆盖不足"
@@ -269,7 +289,6 @@ class Lab:
             elif m.get("spread",0)>.003 or m.get("depth",LIMIT)<LIMIT:
                 why="流动性不足"
             if not why:
-                width=seed["atr"] if k!="F" else max(seed["atr"],seed["fast"],seed["slow"])
                 self.s["pending"][k]=dict(signal=seed["minute"],code=code,side=d,price=b.close,
                                           atr=width,due=t+2)
             self.event(t,code,d,k,why or "等待下一完整分钟开盘")
