@@ -1,5 +1,7 @@
 # TideQuant Market Hunter · OKX 执行版
 
+新增 [V3 独立研究服务](V3.md)。仅做模拟研究时使用 install-v3.sh，下面的 install.sh 用于 V2。
+
 默认 paper。demo 和 live 使用 OKX 交易 API，live 会动用真实资金。支持主账户和子账户。请让 Hunter 独占交易账户，其他程序或人工持仓、挂单会干扰核对。HUNTER_SYMBOLS 是本地白名单，OKX 开通全部币种不会自动扩大交易范围。首次升级先检查旧配置，安装保留非空配置，不自动追加新字段。
 
 ## 升级与配置

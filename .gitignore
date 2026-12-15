@@ -3,3 +3,5 @@ state/
 .env
 *.conf
 *.zip
+*.sqlite3*
+Hunter-V3-Verified.html

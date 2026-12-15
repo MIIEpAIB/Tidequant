@@ -111,6 +111,55 @@ def pool(count, use_alpha=True):
     return list(selected.values()), errors
 
 
+def confirmed(rows):
+    bars = {}
+    for r in rows:
+        if r[8] != "1":
+            continue
+        minute = int(r[0])//60000
+        b = Bar(minute,*map(float,r[1:5]),float(r[7]))
+        if not (0 < b.low <= min(b.open,b.close) <= max(b.open,b.close) <= b.high
+                and math.isfinite(b.high) and 0 <= b.volume < math.inf):
+            raise ValueError("invalid candle")
+        bars[minute] = b
+    return bars
+
+
+def history(code, start, end):
+    """Page backwards. Never synthesize missing bars."""
+    cursor = end
+    while cursor > start:
+        rows = public(OKX, "market/history-candles", instId=code, bar="1m",
+                      after=cursor*60000, limit=min(300,cursor-start))
+        batch = confirmed(rows)
+        page = [b for t,b in batch.items() if start <= t < cursor]
+        if not page:
+            return
+        yield from page
+        cursor = min(b.minute for b in page)
+
+
+def position_bars(code, checked, end):
+    start = max(checked+1,end-120)
+    if start>=end:
+        return []
+    bars = {}
+    for delay in (0,.4,1):
+        if delay:
+            time.sleep(delay)
+        bars.update(confirmed(public(OKX,"market/candles",instId=code,bar="1m",limit=end-start+3)))
+        missing = [t for t in range(start,end) if t not in bars]
+        if not missing:
+            break
+        if delay:
+            bars.update((b.minute,b) for b in history(code,missing[0],missing[-1]+1))
+            if all(t in bars for t in missing):
+                break
+    if any(t not in bars for t in range(start,end)):
+        raise ValueError(f"{code} 持仓分钟线缺失，等待重试 {start}..{end-1}")
+    return [bars[t] for t in range(start,end)]
+
+
 def candles(code, end):
     if code.endswith("-SWAP"):
         rows = public(OKX,"market/candles",instId=code,bar="1m",limit=122)

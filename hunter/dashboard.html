@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TideQuant · Hunter 研究台</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f4ef;color:#192f2a;margin:0;font:14px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#123732;color:white;padding:21px 5%;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap}
+main{width:90%;max-width:1580px;margin:auto}strong{font-size:20px;letter-spacing:.4px}
+small,.dim{color:#647871}header small{color:#b3e5ce}h2{font-size:17px;margin:26px 0 10px}
+section,article{background:#fff;border:1px solid #dce2db;border-radius:12px;padding:16px;overflow:auto}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(254px,1fr));gap:12px}
+.flex{display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+input,select{border:1px solid #c4d1c9;border-radius:8px;padding:9px;background:white;color:inherit}
+table{border-collapse:collapse;width:100%;white-space:nowrap}td,th{text-align:right;border-bottom:1px solid #edf0ed;padding:8px}td:first-child,th:first-child{text-align:left}
+th{color:#647871;font-weight:500}b{font-size:16px}.up{color:#087659}.down{color:#ba4028}
+svg{width:100%;height:60px;margin:8px 0}em{font-style:normal;color:#97610b;background:#fff2ce;border-radius:5px;padding:3px 7px}
+#events{max-height:300px}footer{padding:28px 0;color:#647871}#health{margin-top:20px}#health.bad{color:#aa301a}
+</style>
+<header><strong>TideQuant　/　Hunter V3</strong><small>研究模拟　·　无真实下单　 /　新加坡时间</small></header>
+<main><section id="health">正在连接</section>
+<h2>六组实验 · 已平仓净值</h2><section id="models"></section>
+<div class="flex"><h2>异动观察池</h2><div><input id="query" placeholder="搜索币种" size="12"> <select id="filter"><option>全部阶段</option></select></div></div>
+<div id="grid"></div>
+<h2>最近事件</h2><section id="events"></section>
+<h2>首次点火后 · 顺信号方向毛收益</h2><section id="forward"></section>
+<footer>每 10 秒刷新 · PF 为净盈利总和 / 净亏损绝对值总和，无亏损显示 — · 压力 PF 将固定交易成本加倍 · 缺测显示 —</footer></main>
+<script>
+const $=id=>document.getElementById(id),esc=x=>String(x??'—').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')
+const pct=x=>x==null?'—':(x*100).toFixed(2)+'%',clock=t=>new Date(t*60000).toLocaleString('zh-CN',{timeZone:'Asia/Singapore',hour12:false})
+const table=(cols,rows)=>'<table><tr>'+cols.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')+'</table>'
+let data
+function draw(){
+ if(!data?.board)return
+ const items=data.board.filter(x=>x.token.includes($('query').value.trim().toUpperCase())&&(!$('filter').selectedIndex||x.stage===$('filter').value))
+ $('grid').innerHTML=items.map(x=>{
+ const l=x.line,lo=Math.min(...l),hi=Math.max(...l),points=l.map((p,i)=>i*240/Math.max(1,l.length-1)+','+(56-52*(p-lo)/(hi-lo||1))).join(' ')
+ return '<article><div class="flex"><strong>'+esc(x.token)+'</strong><em>'+esc(x.stage)+'</em></div><div class="flex"><b>'+x.price+'</b><b class="'+(x.r5>=0?'up':'down')+'">'+pct(x.r5)+'</b></div><svg viewBox="0 0 240 60" preserveAspectRatio="none"><polyline points="'+points+'" fill="none" stroke="'+(x.r5>=0?'#0c8966':'#be5038')+'" stroke-width="2"/></svg><div>评分 '+x.score.toFixed(1)+'　量比 '+x.rvol.toFixed(1)+'×</div><div class="dim">OI 1h '+pct(x.micro.oi1h)+'　费率 '+pct(x.micro.funding)+'</div><small>结构 '+x.structure+'　风险 '+x.risk+'　资金流 '+(x.flow_score??'—')+'</small></article>'
+ }).join('')||'暂无匹配候选'
+}
+async function update(){
+ try{
+ const d=await (await fetch('/api')).json();data=d
+ if(!d.last){$('health').textContent=d.status;return}
+ const h=d.last,stale=Date.now()/1000-(h.t+1)*60>100
+ $('health').className=stale?'bad':''
+ $('health').textContent=(stale?'数据滞后　':'最近收盘　')+clock(h.t+1)+'　覆盖 '+h.coverage+'/'+h.total+'　发现延迟 '+h.lag.toFixed(2)+' 秒　模拟持仓 '+(Object.entries(d.positions).map(([k,p])=>k+' '+p.code).join(' / ')||'无')+'　冻结 '+(d.paused.join(', ')||'无')
+ $('models').innerHTML=table(['策略','成交笔数','净损益 U','胜率 %','PF','压力 PF','结算回撤 %'],d.models.map(r=>[r.model+' · '+r.label,r.n,r.net,r.win,r.pf,r.stress,r.dd]))
+ const choice=$('filter').value
+ $('filter').replaceChildren(...['全部阶段',...new Set(d.board.map(s=>s.stage))].map(v=>new Option(v,v)))
+ $('filter').value=choice;if($('filter').selectedIndex<0)$('filter').selectedIndex=0
+ $('events').innerHTML=table(['K线开始','合约','方向','组别','记录'],d.events.map(e=>[clock(e.t),e.code,e.side>0?'多':'空',e.kind,e.details]))
+ $('forward').innerHTML=table(['分钟','样本','均值','平均 MFE','平均 MAE'],d.forward.map(r=>[r.horizon,r.n,pct(r.ret),pct(r.mfe),pct(r.mae)]))
+ draw()
+ }catch(e){$('health').textContent='读取失败，请检查本地研究服务'}
+}
+$('query').oninput=draw;$('filter').onchange=draw;update();setInterval(update,10000)
+</script></html>

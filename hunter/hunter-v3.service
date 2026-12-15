@@ -1,0 +1,23 @@
+[Unit]
+Description=TideQuant Hunter V3 public feed and research
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/HunterV3
+StateDirectory=hunter-v3
+EnvironmentFile=-/etc/hunter-v3.conf
+Environment=V3_DB=/var/lib/hunter-v3/research.sqlite3
+ExecStart=/opt/HunterV3/venv/bin/python -Bu /opt/HunterV3/v3.py run
+Restart=on-failure
+RestartSec=15
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+

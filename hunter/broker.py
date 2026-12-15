@@ -65,6 +65,8 @@ class Broker:
         require(cfg["acctLv"]=="2" and cfg["posMode"]=="net_mode" and "trade" in cfg["perm"].split(","),
                 "需要合约模式、单向持仓和交易权限")
         db.execute("CREATE TABLE IF NOT EXISTS broker(id INTEGER PRIMARY KEY, data TEXT)")
+        db.execute("""CREATE TABLE IF NOT EXISTS execution_log(
+            ref TEXT PRIMARY KEY,code TEXT,kind TEXT,observed REAL,details TEXT)""")
         row = db.execute("SELECT data FROM broker WHERE id=1").fetchone()
         self.s = json.loads(row[0]) if row else dict(uid=cfg["uid"],mode=mode,peak=0,paused=False,
                                                      pending=None,pos=None,last=0,cool={})
@@ -163,6 +165,14 @@ class Broker:
             raise
         require(result["sCode"]=="0" and result["ordId"],"下单未确认，请核对 "+cid)
 
+    def record_fill(self,p,order,kind,ref):
+        detail={key:order.get(key) for key in ("ordId","avgPx","accFillSz","fee","feeCcy",
+                                               "fillTime","side","state","pnl")}
+        detail.update(stop=p["stop"],signal=p.get("signal"),quote=p.get("quote"),
+                      opened=p["opened"],entry_ref=p.get("cid"))
+        self.db.execute("INSERT OR REPLACE INTO execution_log VALUES(?,?,?,?,?)",
+                        (ref,p["code"],kind,time.time(),json.dumps(detail)))
+
     def reconcile(self):
         pending = self.s["pending"]
         p = pending["pos"]
@@ -173,6 +183,7 @@ class Broker:
         require(order["state"] in ("filled","canceled","mmp_canceled"),"等待订单终态")
         filled = D(order["accFillSz"])
         require(0<=filled<=D(p["size"]),"异常成交量")
+        self.record_fill(p,order,"entry" if pending["opening"] else "exit",pending["cid"])
         if filled!=D(p["size"]):
             self.s["paused"]=True
         if pending["opening"] and filled:
@@ -204,6 +215,8 @@ class Broker:
                     confirmed=(fill["state"]=="filled" and D(fill["accFillSz"])==D(p["size"])
                                and fill["side"]==("sell" if p["side"]==1 else "buy"))
                     break
+            if confirmed:
+                self.record_fill(p,fill,"stop",algo["ordId"])
             self.s["cool"][p["code"]]=time.time()+3600
             self.s["pos"]=None
             if not confirmed:
@@ -238,8 +251,8 @@ class Broker:
         now = int(time.time()//60)
         if drawdown or now-p["opened"]>=engine.MAX_HOLD:
             self.send(p,False)
-        elif now>p["checked"] and time.time()%60>=2:
-            bars = markets.candles(p["code"],now)
+        elif now-1>p["checked"] and time.time()%60>=2:
+            bars = markets.position_bars(p["code"],p["checked"],now)
             direction=p["side"]
             if bars[0].minute>p["checked"]+1:
                 self.send(p,False)
@@ -305,6 +318,7 @@ class Broker:
             size,stop=params
             self.s["last"]=end
             self.send(dict(code=code,side=side,size=size,stop=stop,opened=end,checked=end-1,
+                           signal=item,quote=price,
                            trail=side*float(stop),distance=abs(price-float(stop))),True)
             return
 
