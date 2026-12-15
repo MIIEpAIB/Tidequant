@@ -27,7 +27,7 @@
     TG_TOKEN=
     TG_CHAT_ID=
 
-交易账户由 API Key 决定。旧 HUNTER_UID 已忽略，可删除。check 显示账户类型和尾号。首次运行自动记录账户，换到账户不同的密钥时拒绝复用原账本。域名按账户注册区域设置，支持 www.okx.com、eea.okx.com、us.okx.com。只授予读取、交易，限制服务器出口 IP，核对币种和永续权限。设置合约模式、单向持仓、逐仓 2 倍。程序不会更改杠杆。建议先用 demo 及配套的模拟盘密钥验证完整流程。
+交易账户由 API Key 决定。旧 HUNTER_UID 已忽略，可删除。check 显示账户类型和尾号。首次运行自动记录账户，换到账户不同的密钥时拒绝复用原账本。域名按账户注册区域设置，支持 www.okx.com、eea.okx.com、us.okx.com。只授予读取、交易，限制服务器出口 IP，核对币种和永续权限。设置合约模式、单向持仓、逐仓 2 倍。默认只检查杠杆。建议先用 demo 及配套的模拟盘密钥验证完整流程。
 
     sudo systemd-run --wait --pipe --collect -p EnvironmentFile=/etc/market-hunter.conf /usr/bin/python3 -B /opt/MarketHunter/hunter.py check
 
@@ -48,9 +48,18 @@ check 仅读取 OKX，要求空仓且无普通挂单和 conditional 条件单。
     sudo systemd-run --wait --pipe --collect -p EnvironmentFile=/etc/market-hunter.conf /usr/bin/python3 -B /opt/MarketHunter/hunter.py resume --db /var/lib/market-hunter/hunter.sqlite3
     sudo systemctl start market-hunter
 
+## 开仓前按需设置逐仓杠杆
+
+在 /etc/market-hunter.conf 添加以下两行并重启后生效。安装保留原有配置，缺少开关时默认关闭。
+
+    HUNTER_AUTO_LEVERAGE=1
+    HUNTER_LEVERAGE=2
+
+仅 demo/live 生效，兼容 ALL 和固定列表。仅支持 2 倍。check 和 resume 不修改杠杆。已有 2 倍时不写入。启用后先检查候选信号、资金、价格、张数、账户持仓、普通挂单和条件单。调整前额外检查目标合约的 OCO、触发、移动止损、追单、冰山、TWAP 和智能冰山委托。设置后重新查询杠杆、权益、持仓、挂单与盘口，按最新报价重新计算张数。设置或回读失败时记录并排队 Telegram 提醒，跳过该候选。若调整后价格变化或信号过期，可能没有成交但杠杆保持 2 倍。不要与其他程序共享交易账户。禁用自动设置不会恢复原杠杆。
+
 ## 交易所模式的差异
 
-HUNTER_SYMBOLS=ALL 允许动态扫描池内符合条件的 OKX USDT 永续参与开仓。已有 ALL 配置升级后重启即生效，实盘会扩大交易范围。保留固定范围可用 HUNTER_SYMBOLS=ETH,SOL。ALL 不可与列表混写。check 显示 ALL 时只检查账户，不遍历合约。程序在入场前检查每个候选的规格和逐仓杠杆，非 2 倍跳过并继续检查下一名，不自动改杠杆。异动推送不代表成交。
+HUNTER_SYMBOLS=ALL 允许动态扫描池内符合条件的 OKX USDT 永续参与开仓。已有 ALL 配置升级后重启即生效，实盘会扩大交易范围。保留固定范围可用 HUNTER_SYMBOLS=ETH,SOL。ALL 不可与列表混写。check 显示 ALL 时只检查账户，不遍历合约。程序在入场前检查每个候选的规格和逐仓杠杆，非 2 倍的处理由自动设置开关决定。异动推送不代表成交。
 
 - 仅 OKX 普通 USDT 永续。白名单限制可交易标的，不保证入池。BTC 是基准，自身相对强度恒为零。交易所模式只在空仓且未暂停时扫描。持仓期间优先管理仓位，信号统计会有缺口。
 - 以绑定账户实际 USDT 权益估算单笔 0.5% 风险，名义上限取 HUNTER_MAX_USDT 和权益的较小值。按合约面值及步长向下取整，不够最小张数跳过。市价成交可能滑点超限。HUNTER_CAPITAL、HUNTER_FIXED 只用于本地模拟，请保持默认。

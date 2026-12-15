@@ -40,6 +40,11 @@ def plan(spec, price, side, atr, equity, available, cap):
 class Broker:
     def __init__(self, db, mode, check=False):
         self.db = db
+        self.read_only = check
+        auto = os.getenv("HUNTER_AUTO_LEVERAGE","0")
+        require(auto in ("0","1"),"HUNTER_AUTO_LEVERAGE 只能为 0 或 1")
+        require(os.getenv("HUNTER_LEVERAGE","2")=="2","当前仓位模型仅支持逐仓 2x")
+        self.auto = auto=="1"
         require(mode in ("demo","live") and okx.MODE==mode,"模式不一致")
         for key in ("OKX_KEY","OKX_SECRET","OKX_PASSPHRASE","HUNTER_SYMBOLS","HUNTER_MAX_USDT"):
             require(os.getenv(key),"缺少 "+key)
@@ -85,15 +90,43 @@ class Broker:
     def spec(self,code):
         spec = okx.instrument(code)
         require(spec["instCategory"]=="1" and spec["ruleType"]=="normal",code+" 非普通加密合约")
-        lev = okx.account("leverage-info",instId=code,mgnMode="isolated")[0]
-        if D(lev["lever"])!=2:
-            if self.all_swaps:
-                logging.warning("跳过 %s 逐仓杠杆 %sx，要求 2x",code,lev["lever"])
-                return None
-            raise RuntimeError(code+" 逐仓杠杆需为 2x")
         return spec
 
+    def leverage(self,code):
+        rows=okx.account("leverage-info",instId=code,mgnMode="isolated")
+        require(len(rows)==1 and rows[0]["instId"]==code and rows[0]["mgnMode"]=="isolated"
+                and rows[0].get("posSide") in ("net","",None),"逐仓杠杆响应不匹配")
+        value=D(rows[0]["lever"])
+        require(value.is_finite() and value>0,"无效杠杆")
+        return value
+
+    def other_algos(self,code):
+        return any(okx.trade("orders-algo-pending",ordType=kind,instId=code)
+                   for kind in ("oco","trigger","move_order_stop","chase","iceberg","twap","smart_iceberg"))
+
+    def prepare_leverage(self,code,end):
+        require(not self.read_only,"只读检查禁止调整杠杆")
+        try:
+            old=self.leverage(code)
+            if old==2:
+                return True
+            if not self.auto:
+                logging.warning("跳过 %s 逐仓杠杆 %sx，要求 2x",code,old)
+                return False
+            if any(self.snapshot()) or self.other_algos(code) or int(time.time()//60)!=end:
+                self.save(f"跳过 {code} 账户非空或信号过期，未调整杠杆")
+                return False
+            okx.account("set-leverage",post=True,instId=code,mgnMode="isolated",lever="2")
+            require(self.leverage(code)==2,"回读未确认逐仓 2x")
+        except Exception as exc:
+            reason=str(exc)[:160] if isinstance(exc,RuntimeError) else type(exc).__name__
+            self.save(f"跳过 {code} 逐仓 2x 未确认，未下单，请核查杠杆 {reason}")
+            return False
+        self.save(f"{code} 逐仓 {old}x 调整为 2x，回读确认成功")
+        return True
+
     def check(self):
+        print("开仓前自动设置逐仓 2x","开启" if self.auto else "关闭","本次只读")
         print(self.account_type,"尾号",self.s["uid"][-4:],"程序白名单",
               "ALL 动态扫描池，合约规格和逐仓 2x 在入场前逐个检查" if self.all_swaps else ",".join(sorted(self.codes)))
         eq,avail = self.balance()
@@ -101,7 +134,9 @@ class Broker:
         print(okx.MODE,"USDT权益",eq,"可用",avail,"持仓",len(positions),"挂单",len(orders),"条件单",len(stops))
         require(eq>0 and not (positions or orders or stops),"请核对专用账户余额和仓位")
         for code in sorted(self.codes):
-            print(code,"最小张数",self.spec(code)["minSz"])
+            lev=self.leverage(code)
+            print(code,"最小张数",self.spec(code)["minSz"],"当前逐仓杠杆",lev)
+            require(self.auto or lev==2,code+" 逐仓杠杆需为 2x")
         print("只读检查完成，未验证实际下单权限范围")
 
     def send(self,pos,opening):
@@ -220,7 +255,21 @@ class Broker:
             self.save()
         return False
 
+    def sizing(self,item,spec,quote):
+        equity,avail=self.balance()
+        require(equity>self.s["peak"]*.92 and not any(self.snapshot()),"入场前资金或持仓异常")
+        price=quote(item)
+        if not price>0 or abs(price/item["price"]-1)>.01:
+            logging.info("跳过 %s 报价无效或偏离超过 1%%",item["code"])
+            return None
+        params=plan(spec,price,item["side"],item["atr"],equity,avail,self.cap)
+        if not params:
+            logging.info("跳过 %s 止损距离或可下单张数不符合限制",item["code"])
+            return None
+        return price,params
+
     def enter(self,ranking,end,quote):
+        require(not self.read_only,"只读检查禁止下单")
         if self.s["paused"] or self.s["pending"] or self.s["pos"] or self.s["last"]>=end:
             return
         for item in ranking:
@@ -242,17 +291,15 @@ class Broker:
                 continue
             if not spec:
                 continue
-            equity,avail=self.balance()
-            require(equity>self.s["peak"]*.92 and not any(self.snapshot()),"入场前资金或持仓异常")
-            price=quote(item)
-            if not price>0 or abs(price/item["price"]-1)>.01:
-                logging.info("跳过 %s 报价无效或偏离超过 1%%",code)
+            if self.auto and not self.sizing(item,spec,quote):
                 continue
+            if not self.prepare_leverage(code,end):
+                continue
+            final=self.sizing(item,spec,quote)
+            if not final:
+                continue
+            price,params=final
             side=item["side"]
-            params=plan(spec,price,side,item["atr"],equity,avail,self.cap)
-            if not params:
-                logging.info("跳过 %s 止损距离或可下单张数不符合限制",code)
-                continue
             if int(time.time()//60)!=end:
                 return
             size,stop=params

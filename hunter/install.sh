@@ -12,6 +12,11 @@ fi
 if ! [ . -ef "$dest" ]; then
     install -m 644 hunter.py broker.py markets.py engine.py README.md "$dest/"
 fi
+# In-place ZIP extraction may leave root-only files. Python needs read access.
+for module in hunter.py broker.py markets.py engine.py okx.py; do
+    test -f "$dest/$module" && test ! -L "$dest/$module" || exit 1
+    chmod 644 "$dest/$module"
+done
 if [ ! -s config.example ]; then
     echo "Missing or empty config.example" >&2
     exit 1

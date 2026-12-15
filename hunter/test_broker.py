@@ -87,7 +87,8 @@ class Exchange(unittest.TestCase):
         b.balance=lambda:(680,680)
         spec=dict(instCategory="1",ruleType="normal",tickSz=".1",lotSz=".1",ctVal=".1",minSz=".1",maxMktSz="100")
         self.trade.return_value=[dict(sCode="0",ordId="123")]
-        broker.okx.account.side_effect=[[dict(lever="5")],[dict(lever="2")]]
+        broker.okx.account.side_effect=[[dict(instId=c+"-USDT-SWAP",mgnMode="isolated",lever=l)]
+                                       for c,l in [("ETH","5"),("WET","2")]]
         items=[dict(code=c,venue=v,entry_signal=True,minute=99,side=1,price=100,atr=1)
                for c,v in [("A-USDT-SWAP","alpha"),("B-USD-SWAP","swap"),
                            ("ETH-USDT-SWAP","swap"),("WET-USDT-SWAP","swap")]]
@@ -106,6 +107,7 @@ class Exchange(unittest.TestCase):
             broker.Broker(self.db,"demo")
 
     def test_signal(self):
+        self.b.leverage=lambda code:2
         self.b.spec=lambda code:dict(tickSz=".1",lotSz=".1",ctVal=".1",minSz=".1",maxMktSz="100")
         self.b.snapshot=lambda: ([],[],[])
         self.b.balance=lambda:(680,680)
@@ -116,4 +118,69 @@ class Exchange(unittest.TestCase):
                              100,lambda _:100)
         self.trade.assert_called_once()
         self.assertEqual(self.trade.call_args.kwargs["instId"],"SOL-USDT-SWAP")
+
+    def auto_broker(self):
+        with patch.dict(os.environ,HUNTER_AUTO_LEVERAGE="1",HUNTER_SYMBOLS="ALL"):
+            b=broker.Broker(self.db,"demo")
+        b.spec=lambda _:dict(tickSz=".1",lotSz=".1",ctVal=".1",minSz=".1",maxMktSz="100")
+        b.snapshot=lambda:([],[],[])
+        b.other_algos=lambda _:False
+        b.balance=lambda:(680,680)
+        self.trade.return_value=[dict(sCode="0",ordId="123")]
+        broker.okx.account.reset_mock()
+        return b
+
+    @staticmethod
+    def lev(value,code="SOL-USDT-SWAP"):
+        return [dict(instId=code,mgnMode="isolated",posSide="net",lever=value)]
+
+    @patch("time.time",return_value=6001)
+    def test_auto_confirm(self,_):
+        b=self.auto_broker()
+        broker.okx.account.side_effect=[self.lev("10"),self.lev("2"),self.lev("2")]
+        item=dict(code="SOL-USDT-SWAP",venue="swap",entry_signal=True,minute=99,side=1,price=100,atr=1)
+        b.enter([item],100,lambda _:100)
+        self.assertEqual(broker.okx.account.call_count,3)
+        broker.okx.account.assert_any_call("set-leverage",post=True,instId=item["code"],mgnMode="isolated",lever="2")
+        self.trade.assert_called_once()
+
+    @patch("time.time",return_value=6001)
+    def test_auto_failure_next(self,_):
+        b=self.auto_broker()
+        broker.okx.account.side_effect=[self.lev("5"),[],self.lev("5"),self.lev("2","ETH-USDT-SWAP")]
+        items=[dict(code=c+"-USDT-SWAP",venue="swap",entry_signal=True,minute=99,side=1,price=100,atr=1)
+               for c in ("SOL","ETH")]
+        b.enter(items,100,lambda _:100)
+        self.trade.assert_called_once()
+        self.assertEqual(self.trade.call_args.kwargs["instId"],"ETH-USDT-SWAP")
+        self.assertEqual(broker.okx.account.call_count,4)
+        self.assertIn("未确认",self.db.execute("SELECT body FROM messages ORDER BY id").fetchone()[0])
+
+    @patch("time.time",return_value=6001)
+    def test_auto_blockers(self,_):
+        b=self.auto_broker()
+        broker.okx.account.return_value=self.lev("5")
+        b.snapshot=lambda:([],[{}],[])
+        self.assertFalse(b.prepare_leverage("SOL-USDT-SWAP",100))
+        b.snapshot=lambda:([],[],[])
+        self.assertFalse(b.prepare_leverage("SOL-USDT-SWAP",99))
+        self.assertTrue(all(c.args[0]=="leverage-info" for c in broker.okx.account.call_args_list))
+        self.trade.assert_not_called()
+
+    def test_check_no_write(self):
+        b=self.auto_broker()
+        b.codes={"SOL-USDT-SWAP"}
+        broker.okx.account.return_value=self.lev("5")
+        with patch("builtins.print"):
+            b.check()
+        broker.okx.account.assert_called_once_with("leverage-info",instId="SOL-USDT-SWAP",mgnMode="isolated")
+
+    def test_pending_trigger(self):
+        b=self.auto_broker()
+        del b.other_algos
+        self.trade.side_effect=[[],[dict(algoId="1")]]
+        broker.okx.account.return_value=self.lev("10")
+        self.assertFalse(b.prepare_leverage("SOL-USDT-SWAP",100))
+        self.assertEqual(self.trade.call_args.kwargs["ordType"],"trigger")
+        self.assertEqual(broker.okx.account.call_count,1)
 
