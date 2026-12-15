@@ -9,7 +9,7 @@ class Exchange(unittest.TestCase):
     def setUp(self):
         self.db=engine.connect(":memory:",680)
         self.addCleanup(self.db.close)
-        env=dict(OKX_KEY="test",OKX_SECRET="test",OKX_PASSPHRASE="test",HUNTER_UID="2",
+        env=dict(OKX_KEY="test",OKX_SECRET="test",OKX_PASSPHRASE="test",
                  HUNTER_SYMBOLS="SOL",HUNTER_MAX_USDT="20",LIVE_CONFIRM="")
         for mock in (patch.dict(os.environ,env),patch.object(broker.okx,"MODE","demo"),
                      patch.object(broker.okx,"account",return_value=[
@@ -25,16 +25,15 @@ class Exchange(unittest.TestCase):
         broker.okx.account.return_value[0]["mainUid"]="2"
         self.assertEqual(broker.Broker(self.db,"demo").account_type,"主账户")
         with patch.dict(os.environ,HUNTER_UID="9"):
-            with self.assertRaisesRegex(RuntimeError,"HUNTER_UID"):
-                broker.Broker(self.db,"demo")
+            with self.assertLogs(level="WARNING"):
+                self.assertEqual(broker.Broker(self.db,"demo").s["uid"],"2")
         self.trade.assert_not_called()
 
     def test_account_change_blocked(self):
         self.b.save()
         broker.okx.account.return_value[0]["uid"]="1"
-        with patch.dict(os.environ,HUNTER_UID="1"):
-            with self.assertRaisesRegex(RuntimeError,"账本"):
-                broker.Broker(self.db,"demo")
+        with self.assertRaisesRegex(RuntimeError,"账本"):
+            broker.Broker(self.db,"demo")
 
     def test_live_lock(self):
         with patch.object(broker.okx,"MODE","live"):

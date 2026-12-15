@@ -41,7 +41,7 @@ class Broker:
     def __init__(self, db, mode, check=False):
         self.db = db
         require(mode in ("demo","live") and okx.MODE==mode,"模式不一致")
-        for key in ("OKX_KEY","OKX_SECRET","OKX_PASSPHRASE","HUNTER_UID","HUNTER_SYMBOLS","HUNTER_MAX_USDT"):
+        for key in ("OKX_KEY","OKX_SECRET","OKX_PASSPHRASE","HUNTER_SYMBOLS","HUNTER_MAX_USDT"):
             require(os.getenv(key),"缺少 "+key)
         if mode=="live" and not check:
             require(os.getenv("LIVE_CONFIRM")=="ENABLE_REAL_ORDERS","实盘未解锁")
@@ -49,7 +49,9 @@ class Broker:
         self.cap = D(os.environ["HUNTER_MAX_USDT"])
         require(0<self.cap<=1000000,"名义上限无效")
         cfg = okx.account("config")[0]
-        require(cfg["uid"]==os.environ["HUNTER_UID"],"HUNTER_UID 与 API Key 所属账户 UID 不一致")
+        require(cfg.get("uid"),"OKX 未返回账户标识")
+        if os.getenv("HUNTER_UID"):
+            logging.warning("已忽略旧配置 HUNTER_UID，使用 API Key 所属账户")
         self.account_type = "主账户" if cfg["uid"]==cfg["mainUid"] else "子账户"
         require(cfg["acctLv"]=="2" and cfg["posMode"]=="net_mode" and "trade" in cfg["perm"].split(","),
                 "需要合约模式、单向持仓和交易权限")
@@ -84,7 +86,7 @@ class Broker:
         return spec
 
     def check(self):
-        print(self.account_type,"UID 匹配，程序白名单",",".join(sorted(self.codes)))
+        print(self.account_type,"尾号",self.s["uid"][-4:],"程序白名单",",".join(sorted(self.codes)))
         eq,avail = self.balance()
         positions,orders,stops = self.snapshot()
         print(okx.MODE,"USDT权益",eq,"可用",avail,"持仓",len(positions),"挂单",len(orders),"条件单",len(stops))

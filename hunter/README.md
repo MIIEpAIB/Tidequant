@@ -20,7 +20,6 @@
     OKX_KEY=账户APIKey
     OKX_SECRET=账户SecretKey
     OKX_PASSPHRASE=创建密钥时的口令
-    HUNTER_UID=API密钥所属账户完整数字UID
     HUNTER_SYMBOLS=ETH,SOL
     HUNTER_MAX_USDT=20
     HUNTER_LIMIT=132
@@ -28,7 +27,7 @@
     TG_TOKEN=
     TG_CHAT_ID=
 
-域名按账户注册区域设置，支持 www.okx.com、eea.okx.com、us.okx.com。只授予读取、交易，限制服务器出口 IP，核对币种和永续权限。设置合约模式、单向持仓、逐仓 2 倍。程序不会更改杠杆。建议先用 demo 及配套的模拟盘密钥、UID 验证完整流程。
+交易账户由 API Key 决定。旧 HUNTER_UID 已忽略，可删除。check 显示账户类型和尾号。首次运行自动记录账户，换到账户不同的密钥时拒绝复用原账本。域名按账户注册区域设置，支持 www.okx.com、eea.okx.com、us.okx.com。只授予读取、交易，限制服务器出口 IP，核对币种和永续权限。设置合约模式、单向持仓、逐仓 2 倍。程序不会更改杠杆。建议先用 demo 及配套的模拟盘密钥验证完整流程。
 
     sudo systemd-run --wait --pipe --collect -p EnvironmentFile=/etc/market-hunter.conf /usr/bin/python3 -B /opt/MarketHunter/hunter.py check
 
