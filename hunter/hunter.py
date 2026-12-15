@@ -11,6 +11,8 @@ from urllib.request import urlopen
 import engine
 import markets
 
+MODE = os.getenv("HUNTER_MODE","paper")
+
 
 def deliver(db):
     token = os.getenv("TG_TOKEN")
@@ -18,7 +20,7 @@ def deliver(db):
     if not token or not chat:
         return
     for row in db.execute("SELECT * FROM messages WHERE sent=0 ORDER BY id LIMIT 4").fetchall():
-        payload = urlencode(dict(chat_id=chat,text="[Hunter 模拟] "+row["body"])).encode()
+        payload = urlencode(dict(chat_id=chat,text=f"[Hunter {MODE}] "+row["body"])).encode()
         try:
             with urlopen("https://api.telegram.org/bot"+token+"/sendMessage",payload,timeout=5) as r:
                 if not json.load(r)["ok"]:
@@ -45,6 +47,12 @@ def quote(signal):
 
 
 def report(db):
+    if MODE!="paper":
+        row = db.execute("SELECT data FROM broker WHERE id=1").fetchone()
+        if not row:
+            return "尚无交易所快照"
+        s=json.loads(row[0])
+        return f"{MODE} 最近权益 {s.get('equity')} 暂停 {s['paused']} 持仓 {s['pos']} 待确认 {s['pending']}"
     wallet = dict(db.execute("SELECT * FROM wallet").fetchone())
     pos = engine.current(db)
     trades,wins,losses = db.execute("""SELECT count(*),total(max(pnl,0)),total(max(-pnl,0))
@@ -65,7 +73,7 @@ def report(db):
     return status
 
 
-def scan(db, universe, end, fixed):
+def scan(db, universe, end, fixed, broker=None):
     if db.execute("SELECT 1 FROM scans WHERE minute=?",(end-1,)).fetchone():
         return
     pos = engine.current(db)
@@ -119,7 +127,7 @@ def scan(db, universe, end, fixed):
             logging.warning("BTC unavailable or coverage below 80%%, entries blocked")
             if end%15==0:
                 engine.note(db,"行情覆盖不足，跳过入场")
-        elif not pos and not db.execute("SELECT paused FROM wallet").fetchone()[0]:
+        elif broker is None and not pos and not db.execute("SELECT paused FROM wallet").fetchone()[0]:
             for item in ranking:
                 if item["entry_signal"] and int(time.time()//60)==end:
                     try:
@@ -134,15 +142,27 @@ def scan(db, universe, end, fixed):
             engine.note(db,report(db))
     logging.info("scanned %d/%d, top %s",coverage,len(universe),
                  [(r["token"],r["score"]) for r in ranking[:5]])
+    if broker and btc and coverage>=.8*len(universe):
+        broker.enter(ranking,end,quote)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action",choices=["run","once","report","history"])
+    parser.add_argument("action",choices=["run","once","report","history","check","resume"])
     parser.add_argument("--db",default=os.getenv("HUNTER_DB","hunter.sqlite3"))
     parser.add_argument("--limit",type=int,default=int(os.getenv("HUNTER_LIMIT","132")))
     parser.add_argument("--okx-only",action="store_true",default=os.getenv("HUNTER_OKX_ONLY")=="1")
     args = parser.parse_args()
+    if MODE not in ("paper","demo","live"):
+        parser.error("Invalid HUNTER_MODE")
+    if MODE!="paper":
+        if args.action=="once":
+            parser.error("once 仅支持 paper")
+        os.environ["MODE"]=MODE
+        args.okx_only=True
+        args.db+="."+MODE
+    elif args.action in ("check","resume"):
+        parser.error("需要 demo 或 live 模式")
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(message)s")
     capital = float(os.getenv("HUNTER_CAPITAL","680"))
     fixed = float(os.getenv("HUNTER_FIXED","0"))
@@ -150,7 +170,11 @@ def main():
         parser.error("Invalid pool size or capital")
     if args.action in ("report","history") and not os.path.isfile(args.db):
         parser.error("Database not found")
-    if os.name=="posix" and args.action in ("once","run") and args.db!=":memory:":
+    if args.action=="check":
+        from broker import Broker
+        Broker(engine.connect(":memory:",capital),MODE,True).check()
+        return
+    if os.name=="posix" and args.action in ("once","run","resume") and args.db!=":memory:":
         import fcntl
         lock = open(args.db+".lock","a")
         try:
@@ -162,13 +186,43 @@ def main():
         print(report(db))
         return
     if args.action=="history":
+        if MODE!="paper":
+            for row in db.execute("SELECT body FROM messages ORDER BY id DESC LIMIT 30"):
+                print(row[0])
+            return
         for row in db.execute("SELECT * FROM trades ORDER BY id DESC LIMIT 20"):
             print(json.dumps(dict(row),ensure_ascii=False))
         return
+    if MODE!="paper":
+        from broker import Broker
+        broker=Broker(db,MODE)
+        if args.action=="resume":
+            broker.check()
+            require_flat=not broker.s["pending"] and not broker.s["pos"]
+            if not require_flat or broker.balance()[0]<=broker.s["peak"]*.92:
+                parser.error("存在待核对订单、仓位或回撤限制")
+            broker.s["paused"]=False
+            broker.save("已人工恢复")
+            return
+        last_scan=0
+        last_delivery=0
+        broker.save("启动 OKX "+MODE)
+    else:
+        broker=None
     universe = []
     refresh = last_warning = 0
     while True:
         try:
+            if broker:
+                ready=broker.manage()
+                now=int(time.time()//60)
+                if not ready or last_scan>=now or time.time()%60<3:
+                    if not broker.s["pending"] and time.time()-last_delivery>=60:
+                        last_delivery=time.time()
+                        deliver(db)
+                    time.sleep(1 if broker.s["pending"] else 5)
+                    continue
+                last_scan=now
             if time.time()>=refresh:
                 fresh,errors = markets.pool(args.limit,not args.okx_only)
                 if errors:
@@ -179,13 +233,18 @@ def main():
                 refresh = time.time()+(1800 if fresh else 60)
             if not universe and not engine.current(db):
                 raise RuntimeError("No market data available")
-            scan(db,universe,int(time.time()//60),fixed)
+            scan(db,universe,int(time.time()//60),fixed,broker)
+            if broker and broker.s["pending"]:
+                continue
             deliver(db)
             if args.action=="once":
                 print(report(db))
                 return
         except Exception as exc:
             logging.exception("scan failed")
+            if broker and broker.s["pending"] and not broker.s["paused"]:
+                broker.s["paused"]=True
+                broker.save("订单状态异常，暂停新开仓并继续核对，请查看 OKX")
             if args.action=="once":
                 raise
             if time.time()-last_warning>=300:
@@ -193,7 +252,7 @@ def main():
                     engine.note(db,str(exc)[:250])
                 last_warning=time.time()
                 deliver(db)
-        time.sleep(63-time.time()%60)
+        time.sleep(5 if broker else 63-time.time()%60)
 
 
 if __name__=="__main__":

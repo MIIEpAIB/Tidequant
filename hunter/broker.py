@@ -1,0 +1,233 @@
+"""Dedicated OKX subaccount. Persist intent before sending any order."""
+from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+
+import engine
+import markets
+
+if not Path(__file__).with_name("okx.py").exists():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import okx
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def plan(spec, price, side, atr, equity, available, cap):
+    price, atr, equity, available, cap = map(lambda v:D(str(v)),(price,atr,equity,available,cap))
+    tick, lot, value = map(D,(spec["tickSz"],spec["lotSz"],spec["ctVal"]))
+    distance = max(2*atr,price/100)
+    direction = ROUND_FLOOR if side==1 else ROUND_CEILING
+    stop = ((price-side*distance)/tick).to_integral_value(rounding=direction)*tick
+    risk = abs(price-stop)
+    if risk > price*D(".08") or risk <= 0:
+        return
+    cost = risk+price*D(".002")
+    units = min(equity*D(".005")/cost, min(cap,equity)/price,available/(price/2+cost))
+    size = (min(units/value,D(spec["maxMktSz"]))//lot)*lot
+    if size>=D(spec["minSz"]) and size>0:
+        return format(size,"f"),format(stop,"f")
+
+
+class Broker:
+    def __init__(self, db, mode, check=False):
+        self.db = db
+        require(mode in ("demo","live") and okx.MODE==mode,"模式不一致")
+        for key in ("OKX_KEY","OKX_SECRET","OKX_PASSPHRASE","HUNTER_UID","HUNTER_SYMBOLS","HUNTER_MAX_USDT"):
+            require(os.getenv(key),"缺少 "+key)
+        if mode=="live" and not check:
+            require(os.getenv("LIVE_CONFIRM")=="ENABLE_REAL_ORDERS","实盘未解锁")
+        self.codes = {s.strip().upper()+"-USDT-SWAP" for s in os.environ["HUNTER_SYMBOLS"].split(",")}
+        self.cap = D(os.environ["HUNTER_MAX_USDT"])
+        require(0<self.cap<=1000000,"名义上限无效")
+        cfg = okx.account("config")[0]
+        require(cfg["uid"]==os.environ["HUNTER_UID"] and cfg["uid"]!=cfg["mainUid"],"需匹配专用子账户 UID")
+        require(cfg["acctLv"]=="2" and cfg["posMode"]=="net_mode" and "trade" in cfg["perm"].split(","),
+                "需要合约模式、单向持仓和交易权限")
+        db.execute("CREATE TABLE IF NOT EXISTS broker(id INTEGER PRIMARY KEY, data TEXT)")
+        row = db.execute("SELECT data FROM broker WHERE id=1").fetchone()
+        self.s = json.loads(row[0]) if row else dict(uid=cfg["uid"],mode=mode,peak=0,paused=False,
+                                                     pending=None,pos=None,last=0,cool={})
+        require(self.s["uid"]==cfg["uid"] and self.s["mode"]==mode,"账本与账户不匹配")
+
+    def save(self, message=None):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO broker VALUES(1,?)",(json.dumps(self.s),))
+            if message:
+                logging.info(message)
+                engine.note(self.db,message)
+
+    def balance(self):
+        row = next(r for r in okx.account("balance",ccy="USDT")[0]["details"] if r["ccy"]=="USDT")
+        return float(row["eq"]),float(row["availBal"] or 0)
+
+    def snapshot(self):
+        positions = [p for p in okx.account("positions") if D(p["pos"])]
+        orders = okx.trade("orders-pending")
+        stops = okx.trade("orders-algo-pending",ordType="conditional")
+        return positions,orders,stops
+
+    def spec(self,code):
+        spec = okx.instrument(code)
+        require(spec["instCategory"]=="1" and spec["ruleType"]=="normal",code+" 非普通加密合约")
+        lev = okx.account("leverage-info",instId=code,mgnMode="isolated")[0]
+        require(D(lev["lever"])==2,code+" 逐仓杠杆需为 2x")
+        return spec
+
+    def check(self):
+        eq,avail = self.balance()
+        positions,orders,stops = self.snapshot()
+        print(okx.MODE,"USDT权益",eq,"可用",avail,"持仓",len(positions),"挂单",len(orders),"条件单",len(stops))
+        require(eq>0 and not (positions or orders or stops),"请核对专用账户余额和仓位")
+        for code in sorted(self.codes):
+            print(code,"最小张数",self.spec(code)["minSz"])
+        print("只读检查完成，未验证实际下单权限范围")
+
+    def send(self,pos,opening):
+        require(not self.s["pending"],"订单待核对")
+        cid = "mh"+uuid.uuid4().hex[:26]
+        side = pos["side"] if opening else -pos["side"]
+        args = dict(instId=pos["code"],tdMode="isolated",ordType="market",sz=pos["size"],
+                    side="buy" if side==1 else "sell",clOrdId=cid)
+        if opening:
+            pos["cid"] = cid
+            args["attachAlgoOrds"]=[dict(attachAlgoClOrdId=cid+"s",slOrdPx="-1",
+                                         slTriggerPx=pos["stop"],slTriggerPxType="last")]
+        else:
+            args["reduceOnly"]=True
+        self.s["pending"]=dict(cid=cid,opening=opening,pos=pos,sent=time.time())
+        self.save(f"准备{'开' if opening else '平'}仓 {pos['code']} {args['side']} {pos['size']}张 止损 {pos['stop']} {cid}")
+        try:
+            result = okx.trade("order",post=True,**args)[0]
+        except okx.CryptoPermissionDenied:
+            self.s["paused"]=True
+            if opening:
+                self.s["pending"]=None
+            self.save("50123 币种权限拒绝，暂停开仓，立即核对仓位 "+pos["code"])
+            raise
+        require(result["sCode"]=="0" and result["ordId"],"下单未确认，请核对 "+cid)
+
+    def reconcile(self):
+        pending = self.s["pending"]
+        p = pending["pos"]
+        order = okx.trade("order",instId=p["code"],clOrdId=pending["cid"])[0]
+        require(order["clOrdId"]==pending["cid"] and order["instId"]==p["code"],"订单不匹配")
+        if order["state"] in ("live","partially_filled") and time.time()-pending.get("sent",0)<10:
+            return
+        require(order["state"] in ("filled","canceled","mmp_canceled"),"等待订单终态")
+        filled = D(order["accFillSz"])
+        require(0<=filled<=D(p["size"]),"异常成交量")
+        if filled!=D(p["size"]):
+            self.s["paused"]=True
+        if pending["opening"] and filled:
+            p["size"]=str(filled)
+            p["entry"]=order["avgPx"]
+            self.s["pos"]=p
+        elif not pending["opening"]:
+            remaining = D(p["size"])-filled
+            self.s["pos"]=dict(p,size=str(remaining)) if remaining else None
+            if not remaining:
+                self.s["cool"][p["code"]]=time.time()+3600
+        self.s["pending"]=None
+        self.save(f"{p['code']} {order['state']} 成交 {filled} 张 均价 {order['avgPx']} 手续费 {order['fee']} 暂停 {self.s['paused']}")
+
+    def manage(self):
+        if self.s["pending"]:
+            self.reconcile()
+            if self.s["pending"]:
+                return False
+        p = self.s["pos"]
+        positions,orders,stops = self.snapshot()
+        if p and not positions:
+            require(not orders and not stops,"空仓仍有委托，请人工核对")
+            history=okx.trade("orders-algo-history",ordType="conditional",state="effective",instId=p["code"])
+            confirmed=False
+            for algo in history:
+                if algo.get("algoClOrdId")==p["cid"]+"s" and algo.get("ordId"):
+                    fill=okx.trade("order",instId=p["code"],ordId=algo["ordId"])[0]
+                    confirmed=(fill["state"]=="filled" and D(fill["accFillSz"])==D(p["size"])
+                               and fill["side"]==("sell" if p["side"]==1 else "buy"))
+                    break
+            self.s["cool"][p["code"]]=time.time()+3600
+            self.s["pos"]=None
+            if not confirmed:
+                self.s["paused"]=True
+            self.save(("交易所止损已成交 " if confirmed else "持仓已消失，暂停并核对成交 ")+p["code"])
+            return False
+        if p:
+            require(len(positions)==1 and positions[0]["instId"]==p["code"] and
+                    positions[0]["mgnMode"]=="isolated" and D(positions[0]["pos"])==p["side"]*D(p["size"]),
+                    "持仓不匹配，请立即核查")
+            protected = any(r["instId"]==p["code"] and r.get("algoClOrdId")==p["cid"]+"s"
+                            and r["side"]==("sell" if p["side"]==1 else "buy")
+                            and r.get("slOrdPx")=="-1" and D(r.get("slTriggerPx") or 0)==D(p["stop"])
+                            and D(r.get("sz") or 0)>=D(p["size"]) for r in stops)
+            if not protected:
+                self.s["paused"]=True
+                self.save("未核实足额保护单，尝试只减仓退出")
+                self.send(p,False)
+                return False
+        else:
+            require(not (positions or orders or stops),"存在非本程序持仓或委托")
+        equity,_ = self.balance()
+        self.s["peak"]=max(equity,self.s["peak"])
+        drawdown = equity<=self.s["peak"]*.92
+        if drawdown and not self.s["paused"]:
+            self.s["paused"]=True
+            self.save("回撤达到8%，暂停开仓")
+        self.s["equity"]=equity
+        self.save()
+        if not p:
+            return not self.s["paused"]
+        now = int(time.time()//60)
+        if drawdown or now-p["opened"]>=engine.MAX_HOLD:
+            self.send(p,False)
+        elif now>p["checked"] and time.time()%60>=2:
+            bars = markets.candles(p["code"],now)
+            direction=p["side"]
+            if bars[0].minute>p["checked"]+1:
+                self.send(p,False)
+                return False
+            for b in bars:
+                if b.minute<=p["checked"]:
+                    continue
+                if direction*b.close<=p["trail"]:
+                    self.send(p,False)
+                    return False
+                p["trail"]=max(p["trail"],direction*b.close-2*p["distance"])
+                p["checked"]=b.minute
+            self.save()
+        return False
+
+    def enter(self,ranking,end,quote):
+        if self.s["paused"] or self.s["pending"] or self.s["pos"] or self.s["last"]>=end:
+            return
+        for item in ranking:
+            code=item["code"]
+            if (code not in self.codes or item["venue"]!="swap" or not item["entry_signal"]
+                    or item["minute"]!=end-1 or self.s["cool"].get(code,0)>time.time()):
+                continue
+            spec=self.spec(code)
+            equity,avail=self.balance()
+            require(equity>self.s["peak"]*.92 and not any(self.snapshot()),"入场前资金或持仓异常")
+            price=quote(item)
+            if not price>0 or abs(price/item["price"]-1)>.01:
+                continue
+            side=item["side"]
+            params=plan(spec,price,side,item["atr"],equity,avail,self.cap)
+            if not params or int(time.time()//60)!=end:
+                continue
+            size,stop=params
+            self.s["last"]=end
+            self.send(dict(code=code,side=side,size=size,stop=stop,opened=end,checked=end-1,
+                           trail=side*float(stop),distance=abs(price-float(stop))),True)
+            return
+

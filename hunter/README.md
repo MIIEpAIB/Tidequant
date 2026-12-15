@@ -1,6 +1,64 @@
-# TideQuant Market Hunter
+# TideQuant Market Hunter · OKX 执行版
 
-依据 [PhyrexNi 公开帖](https://x.com/PhyrexNi/status/2131829291289903297) 重建多币扫描、模拟交易和 Telegram 跟踪流程。原作者未公开完整选币、信号、撮合及退出公式。以下参数均为本项目研究假设。未验证原帖收益或盈利因子。无交易所密钥、实盘下单或与 M1 共享状态的代码。
+默认 paper。demo 和 live 使用 OKX 交易 API，live 会动用真实资金。原版 TideQuant 与 Hunter 必须使用不同的专用子账户，禁止其他机器人或人工在 Hunter 账户同时交易。首次升级先检查旧配置，安装保留非空配置，不自动追加新字段。
+
+## 升级与配置
+
+解压到独立目录，在其中执行以下命令。若有真实仓位或待确认订单，先在交易所核对处理，停服务不会平仓。切换模式前也必须核对旧模式。
+
+    python3 -m unittest discover -s . -v
+    sudo systemctl stop market-hunter
+    sudo sh install.sh
+    sudo chmod 600 /etc/market-hunter.conf
+    sudo nano /etc/market-hunter.conf
+
+参照 config.example 更新，保留已有 Telegram 参数，删除重复键。下面是实盘只读检查用配置，暂不解锁。
+
+    HUNTER_MODE=live
+    LIVE_CONFIRM=
+    OKX_BASE=https://www.okx.com
+    OKX_KEY=子账户APIKey
+    OKX_SECRET=子账户SecretKey
+    OKX_PASSPHRASE=创建密钥时的口令
+    HUNTER_UID=专用子账户完整数字UID
+    HUNTER_SYMBOLS=ETH,SOL
+    HUNTER_MAX_USDT=20
+    HUNTER_LIMIT=132
+    HUNTER_OKX_ONLY=1
+    TG_TOKEN=
+    TG_CHAT_ID=
+
+域名按账户注册区域设置，支持 www.okx.com、eea.okx.com、us.okx.com。只授予读取、交易，限制服务器出口 IP，核对币种和永续权限。设置合约模式、单向持仓、逐仓 2 倍。程序不会更改杠杆。建议先用 demo 及配套的模拟盘密钥、UID 验证完整流程。
+
+    sudo systemd-run --wait --pipe --collect -p EnvironmentFile=/etc/market-hunter.conf /usr/bin/python3 -B /opt/MarketHunter/hunter.py check
+
+check 仅读取 OKX，要求空仓且无普通挂单和 conditional 条件单。它不检查所有策略委托、不验证成交、币种实际下单权限或本地暂停状态。确认要实盘后，在配置中将 LIVE_CONFIRM 设为 ENABLE_REAL_ORDERS。执行下列命令即开始自动交易。
+
+    sudo systemctl enable market-hunter
+    sudo systemctl restart market-hunter
+    sudo journalctl -u market-hunter -f
+
+查看实盘最后一次快照，history 可查看最近 30 条事件。demo 需改为 HUNTER_MODE=demo。不要直接查看旧 paper 库判断实盘。
+
+    sudo env HUNTER_MODE=live python3 /opt/MarketHunter/hunter.py report --db /var/lib/market-hunter/hunter.sqlite3
+    sudo env HUNTER_MODE=live python3 /opt/MarketHunter/hunter.py history --db /var/lib/market-hunter/hunter.sqlite3
+
+如果已暂停，核对交易所无仓位和未结订单、无本地待确认项且回撤未超限后，停服务再执行下面的恢复命令。成功后才重启。51603 持续出现时禁止删除数据库或重发订单，先按客户端订单号核对。未能确认的订单需要人工对账。
+
+    sudo systemctl stop market-hunter
+    sudo systemd-run --wait --pipe --collect -p EnvironmentFile=/etc/market-hunter.conf /usr/bin/python3 -B /opt/MarketHunter/hunter.py resume --db /var/lib/market-hunter/hunter.sqlite3
+    sudo systemctl start market-hunter
+
+## 交易所模式的差异
+
+- 仅 OKX 普通 USDT 永续。白名单限制可交易标的，不保证入池。BTC 是基准，自身相对强度恒为零。交易所模式只在空仓且未暂停时扫描。持仓期间优先管理仓位，信号统计会有缺口。
+- 以专用子账户实际 USDT 权益估算单笔 0.5% 风险，名义上限取 HUNTER_MAX_USDT 和权益的较小值。按合约面值及步长向下取整，不够最小张数跳过。市价成交可能滑点超限。HUNTER_CAPITAL、HUNTER_FIXED 只用于本地模拟，请保持默认。
+- 一次一个仓位。下单附交易所止损，核对失败尝试 reduceOnly 退出。移动保护由进程按分钟收盘计算，不会更新交易所初始止损。持有 360 分钟、行情恢复后发现超过缓存、或权益较峰值回撤 8% 时尝试只减仓退出。断线或交易所拒单时退出不保证成功。暂停只阻止新开仓，需人工关注残仓和未确认订单。
+- 独立数据库后缀 .live 和 .demo。程序会在请求前持久化订单意图，重启按 clOrdId 查询。实际收益、手续费和资金费用以 OKX 成交与账单为准。Telegram 可选。
+
+## 以下为本地模拟模式说明
+
+依据 [PhyrexNi 公开帖](https://x.com/PhyrexNi/status/2131829291289903297) 重建多币扫描、模拟交易和 Telegram 跟踪流程。原作者未公开完整公式，未验证原帖收益或盈利因子。paper 模式无需交易所密钥。
 
 ## Ubuntu 部署
 

@@ -1,0 +1,80 @@
+import os
+import unittest
+from unittest.mock import patch
+import broker
+import engine
+
+
+class Exchange(unittest.TestCase):
+    def setUp(self):
+        self.db=engine.connect(":memory:",680)
+        self.addCleanup(self.db.close)
+        env=dict(OKX_KEY="test",OKX_SECRET="test",OKX_PASSPHRASE="test",HUNTER_UID="2",
+                 HUNTER_SYMBOLS="SOL",HUNTER_MAX_USDT="20",LIVE_CONFIRM="")
+        for mock in (patch.dict(os.environ,env),patch.object(broker.okx,"MODE","demo"),
+                     patch.object(broker.okx,"account",return_value=[
+                         dict(uid="2",mainUid="1",acctLv="2",posMode="net_mode",perm="read_only,trade")])):
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.trade=patch.object(broker.okx,"trade").start()
+        self.addCleanup(patch.stopall)
+        self.b=broker.Broker(self.db,"demo")
+        self.pos=dict(code="SOL-USDT-SWAP",side=1,size="1",stop="98",opened=1,checked=1,trail=98,distance=2)
+
+    def test_live_lock(self):
+        with patch.object(broker.okx,"MODE","live"):
+            with self.assertRaisesRegex(RuntimeError,"未解锁"):
+                broker.Broker(self.db,"live")
+
+    def test_cap(self):
+        spec=dict(tickSz=".1",lotSz=".1",ctVal=".1",minSz=".1",maxMktSz="100")
+        self.assertEqual(broker.plan(spec,100,1,1,680,680,20),("2.0","98"))
+        self.assertIsNone(broker.plan(spec,100,1,1,680,680,.5))
+        self.assertEqual(broker.plan(spec,100,-1,1,680,680,20)[1],"102")
+
+    def test_timeout_restart(self):
+        self.trade.side_effect=TimeoutError()
+        with self.assertRaises(TimeoutError):
+            self.b.send(self.pos,True)
+        args=self.trade.call_args.kwargs
+        self.assertEqual(args["attachAlgoOrds"][0]["slTriggerPx"],"98")
+        b=broker.Broker(self.db,"demo")
+        with self.assertRaises(RuntimeError):
+            b.send(self.pos,True)
+        self.trade.assert_called_once()
+        self.trade.side_effect=None
+        self.trade.return_value=[dict(instId=self.pos["code"],clOrdId=args["clOrdId"],state="filled",
+                                      accFillSz="1",avgPx="100",fee="-.01")]
+        b.reconcile()
+        self.assertNotIn("post",self.trade.call_args.kwargs)
+        self.assertEqual(b.s["pos"]["entry"],"100")
+        self.assertIsNone(b.s["pending"])
+
+    def test_unprotected_reduce_only(self):
+        self.pos["cid"]="abc"
+        self.b.s["pos"]=self.pos
+        self.b.snapshot=lambda: ([dict(instId=self.pos["code"],pos="1",mgnMode="isolated")],[],[])
+        self.trade.return_value=[dict(sCode="0",ordId="123")]
+        self.assertFalse(self.b.manage())
+        self.assertTrue(self.trade.call_args.kwargs["reduceOnly"])
+        self.assertEqual(self.trade.call_args.kwargs["side"],"sell")
+        self.assertTrue(self.b.s["paused"])
+
+    def test_unknown_position(self):
+        self.b.snapshot=lambda: ([{}],[],[])
+        with self.assertRaises(RuntimeError):
+            self.b.manage()
+        self.trade.assert_not_called()
+
+    def test_signal(self):
+        self.b.spec=lambda code:dict(tickSz=".1",lotSz=".1",ctVal=".1",minSz=".1",maxMktSz="100")
+        self.b.snapshot=lambda: ([],[],[])
+        self.b.balance=lambda:(680,680)
+        self.trade.return_value=[dict(sCode="0",ordId="123")]
+        with patch("time.time",return_value=6001):
+            for code in ("BTC-USDT-SWAP","SOL-USDT-SWAP","SOL-USDT-SWAP"):
+                self.b.enter([dict(code=code,venue="swap",entry_signal=True,minute=99,side=1,price=100,atr=1)],
+                             100,lambda _:100)
+        self.trade.assert_called_once()
+        self.assertEqual(self.trade.call_args.kwargs["instId"],"SOL-USDT-SWAP")
+
